@@ -5,6 +5,58 @@ All notable changes to `@zakkster/lite-ambient-fx` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] -- 2026-12-24
+
+You need this release if you use `/worker` with `canvasControl.pause()`: the
+peer range `^1.2.0` allows `lite-worker` 1.6.x, which a fresh install gives you,
+and there the effect could freeze at a tab switch. The release also fixes how worker mode starts,
+hides and reports faults.
+
+### Changed
+
+- **`ready` rejects when the effect cannot start** (unknown theme, the core
+  module does not load, workers forbidden by CSP). It used to stay pending. If
+  your page neither handles `ready` nor gives `onWorkerError`, you now get an
+  unhandled rejection in that case. `destroy()` before the effect loaded leaves
+  `ready` pending, as before.
+
+### Fixed
+
+- With `lite-worker` 1.6.x, the effect froze at a tab switch after
+  `canvasControl.pause()` followed by `fx.resume()`, or after a
+  `canvasControl.pause()` made while the core was loading.
+- Giving `onWorkerError` threw `DataCloneError`.
+- A throw during creation left a Worker running.
+- Built in a hidden tab, or resumed with `resume()` in one, the effect ran there.
+- `setTheme()`, `updateConfig()`, `setPointer()`, `setFrameBudget()`, `pause()`
+  and `resume()` called before the effect had loaded were dropped.
+- A later fault, such as an unknown theme in `setTheme()`, now reaches
+  `onWorkerError`.
+- `state()` after a failed start gives `null`.
+- A device pixel ratio change while the core was loading was lost.
+- `WORKER_VERSION` is the package version. It said `1.7.0`.
+- `setPointer()` with a spec that leaves out `mode`, or with `null`, keeps the
+  last mode on the page side too, as the core does. It stopped the pointer
+  messages.
+- `setPointer()` after `destroy()` binds no listener.
+- Types: `setFrameBudget()` of the worker instance named a type that
+  `AmbientFX.d.ts` does not export. It takes `FrameBudgetOptions`.
+
+### Added
+
+- Tests that run the real `lite-worker` (part of `npm test`), and
+  `test/browser.mjs`, run by hand with `npm run test:browser`. Up to 1.8.0 the
+  test suite also passed with a `lite-worker` whose `defineWorker()` throws: no
+  test started the real one. The `lite-worker` dev dependency is now `^1.6.1`.
+  The peer range stays `^1.2.0`, and it was tested with 1.2.0 and 1.6.1.
+
+### Known limits
+
+- `lite-worker` before 1.6.0 ends a `canvasControl.pause()` at the next tab
+  switch, and its `canvasControl.resume()` runs the effect also in a hidden tab.
+- After `canvasControl.dispose()` the tab and the size are no longer forwarded;
+  `fx.resume()` reads the tab once.
+
 ## [1.8.0] -- 2026-07-26
 
 Hardening and honesty release. No API changes: every import, theme, and behavior

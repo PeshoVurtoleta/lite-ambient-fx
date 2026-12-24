@@ -574,15 +574,35 @@ This lives on a **separate export path**. The core file stays zero-dependency;
 ```js
 import { createAmbientFXWorker } from '@zakkster/lite-ambient-fx/worker';
 
-const fx = createAmbientFXWorker(document.getElementById('fx'), {
-    theme: 'Aurora',
-    pointer: { mode: 'repel', radius: 240, strength: 14 },
-    frameBudget: { targetMs: 20 },
-});
-
-await fx.ready;          // resolves once the worker has mounted the canvas
-fx.setTheme('Cosmic');   // same control surface as createAmbientFX
+let fx = null;
+try {
+    fx = createAmbientFXWorker(document.getElementById('fx'), {
+        theme: 'Aurora',
+        pointer: { mode: 'repel', radius: 240, strength: 14 },
+        frameBudget: { targetMs: 20 },
+        onWorkerError: (err) => console.warn(err.message),
+    });
+    await fx.ready;          // the effect has started
+    fx.setTheme('Cosmic');
+} catch (err) {
+    if (fx) fx.destroy();    // the worker stays until you do this
+    else console.warn(err.message);   // creation threw: onWorkerError is not called
+}
 ```
+
+`ready` rejects when the effect cannot start: an unknown theme, the core module
+does not load, or CSP forbids workers. By then the canvas has been transferred to
+the worker, so a retry needs a new canvas element. If you neither handle `ready`
+nor give `onWorkerError`, such a failure is an unhandled rejection.
+
+`onWorkerError` gets each fault once, including the one that rejected `ready`,
+and later ones such as `setTheme('Nope')` on a running effect. After a failed
+start, `state()` gives `null`. `destroy()` before the effect has loaded leaves
+`ready` pending.
+
+Commands you send before `ready` (`setTheme`, `updateConfig`, `setPointer`,
+`setFrameBudget`, `pause`, `resume`) are kept and applied at the start. A bad one
+goes to `onWorkerError` and does not stop the start.
 
 Install the peer when you use this path:
 
@@ -596,13 +616,24 @@ The instance lives on another thread, so the synchronous getters serve the last
 snapshot rather than live state:
 
 ```js
-fx.count;                    // last known, may lag one frame
+fx.count;                    // as of ready, or of the last state()
 const snap = await fx.state();   // fresh read: theme, count, running,
                                  // reducedMotion, spawned, config, spriteCache
 ```
 
-Everything else matches: `setTheme`, `updateConfig`, `setPointer`,
-`setFrameBudget`, `pause`, `resume`, `destroy`.
+`setTheme`, `updateConfig`, `setPointer`, `setFrameBudget`, `pause`, `resume` and
+`destroy` are there, and `setPointer` is partial as on the main thread. The
+differences:
+
+- A command is a message. A bad theme name or spec does not throw at the call;
+  it reaches `onWorkerError`.
+- Themes and behaviors you added on the page with `registerTheme` or
+  `registerBehavior` do not exist in the worker.
+- Options are copied to the worker, and a function cannot be copied:
+  `frameBudget.onDegrade` throws `DataCloneError`, at creation and in
+  `setFrameBudget()`.
+- There is no `baseConfig`, `pointer` or `frameBudget` getter.
+- `resume()` also ends a `canvasControl.pause()`.
 
 ### What the worker entry handles for you
 
@@ -613,6 +644,10 @@ Everything else matches: `setTheme`, `updateConfig`, `setPointer`,
   host tab's visibility the way the main thread's is, so the worker pauses the
   instance explicitly when the tab hides and resumes it when it returns. An
   explicit `pause()` you called yourself is never undone by a visibility flip.
+  Built in a hidden tab, or resumed with `resume()` in one, the effect waits
+  until the tab is shown. With `lite-worker` before 1.6.0, `canvasControl.pause()`
+  ends at the next tab switch, and `canvasControl.resume()` runs the effect also
+  in a hidden tab.
 - **Reduced motion.** `matchMedia` does not exist in a worker, so the main side
   watches `(prefers-reduced-motion: reduce)` and forwards flips. Degrade and
   restore behave identically to on-thread.
@@ -623,10 +658,10 @@ Everything else matches: `setTheme`, `updateConfig`, `setPointer`,
 
 ### Fallback
 
-Worker mode needs `Worker`, `OffscreenCanvas`, `canvas.transferControlToOffscreen`,
-and module-worker support. When any of those is missing, `createAmbientFXWorker`
-returns a main-thread instance behind the same interface, so you do not need two
-code paths:
+Worker mode needs `Worker`, `OffscreenCanvas` and
+`canvas.transferControlToOffscreen`. When any of those is missing,
+`createAmbientFXWorker` returns a main-thread instance behind the same interface,
+so you do not need two code paths:
 
 ```js
 const fx = createAmbientFXWorker(canvas, { theme: 'Aurora' });
@@ -634,6 +669,10 @@ fx.mode;    // 'worker' or 'main'
 ```
 
 Pass `fallback: false` to make an unsupported environment throw instead.
+
+In fallback mode an effect that cannot start (an unknown theme) throws from
+`createAmbientFXWorker` itself, `ready` resolves to `null`, and `onWorkerError`
+is not called.
 
 Check up front if you want to branch yourself:
 

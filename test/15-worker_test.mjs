@@ -239,23 +239,22 @@ describe('worker body conformance', () => {
 
     test('pointer coordinates forwarded from the main thread reach the field', async () => {
         const { ctx, draw } = await bootWorker({
-            theme: 'Fire', overrides: { count: 60 },
-            pointer: { mode: 'repel', radius: 400, strength: 40 },
+            theme: 'Snow', overrides: { count: 600 },
+            pointer: { mode: 'repel', radius: 200, strength: 60 },
         });
         let t = 0;
-        for (let i = 0; i < 10; i++) pump(t += 16);
-        draw.ops.length = 0;
-        pump(t += 16);
-        const before = draw.ops.filter((o) => o[0] === 'D').map((o) => o[1]);
-
+        /** Sprites drawn within 100 px of the middle, over 20 frames. */
+        const near = () => {
+            draw.ops.length = 0;
+            for (let i = 0; i < 20; i++) pump(t += 16);
+            return draw.ops.filter((o) => o[0] === 'D' && Math.hypot(o[1] - 400, o[2] - 300) < 100).length;
+        };
+        near();
+        const before = near();
         ctx._deliver('afx:pointer', { x: 400, y: 300 });
-        draw.ops.length = 0;
-        pump(t += 16);
-        const after = draw.ops.filter((o) => o[0] === 'D').map((o) => o[1]);
-
-        let moved = 0;
-        for (let i = 0; i < Math.min(before.length, after.length); i++) if (before[i] !== after[i]) moved++;
-        assert.ok(moved > 0, 'forwarded pointer had no effect on particle positions');
+        near();
+        const after = near();
+        assert.ok(before > 100 && after < before * 0.2, `near the pointer: ${before} -> ${after}`);
         ctx._deliver('afx:destroy');
     });
 

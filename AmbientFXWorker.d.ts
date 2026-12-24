@@ -4,7 +4,7 @@
  * Separate entry point: importing the core never pulls @zakkster/lite-worker in.
  */
 
-import type { AmbientConfig, AmbientOptions, PointerSpec, FrameBudgetSpec } from './AmbientFX.js';
+import type { AmbientConfig, AmbientOptions, PointerSpec, FrameBudgetOptions } from './AmbientFX.js';
 
 export declare const WORKER_VERSION: string;
 
@@ -26,6 +26,11 @@ export interface AmbientWorkerState {
     spriteCache: WorkerSpriteCacheStats | null;
 }
 
+/**
+ * In worker mode the options are copied to the worker, and a function cannot be
+ * copied: `frameBudget.onDegrade` makes createAmbientFXWorker() throw
+ * DataCloneError. Themes and behaviors registered on the page do not exist there.
+ */
 export interface AmbientWorkerOptions extends AmbientOptions {
     /** Degrade to a main-thread instance when the environment cannot do worker mode. Default true. */
     fallback?: boolean;
@@ -33,7 +38,13 @@ export interface AmbientWorkerOptions extends AmbientOptions {
     workerName?: string;
     /** Device-pixel-ratio ceiling forwarded to adoptCanvas. Default 2. */
     maxDpr?: number;
-    /** Called with any error surfaced by the worker. */
+    /**
+     * Called once for each fault the worker reports: one that stops the start
+     * (`ready` rejects with the same Error), a command that threw, a later error
+     * of the worker. When it is given, a `ready` you never handle is not an
+     * unhandled rejection. Not called in fallback mode, or when
+     * createAmbientFXWorker() itself throws.
+     */
     onWorkerError?: (err: Error) => void;
 }
 
@@ -41,15 +52,25 @@ export interface AmbientWorkerOptions extends AmbientOptions {
 export interface AmbientWorkerInstance {
     /** The underlying lite-worker handle (escape hatch); null in fallback mode. */
     readonly worker: unknown | null;
-    /** adoptCanvas control; null in fallback mode. */
+    /**
+     * adoptCanvas control; null in fallback mode. pause() holds the effect until
+     * canvasControl.resume() or resume(); canvasControl.resume() does not end a
+     * pause(). After dispose() the tab and the size are no longer forwarded.
+     * lite-worker before 1.6.0 ends this pause() at the next tab switch, and its
+     * resume() runs the effect also in a hidden tab.
+     */
     readonly canvasControl: { resize(): void; pause(): void; resume(): void; dispose(): void } | null;
-    /** Resolves once the worker has mounted the canvas. */
+    /**
+     * Resolves once the worker has started the effect (null in fallback mode).
+     * Rejects when the effect cannot start; call destroy() then. Stays pending
+     * if destroy() comes first.
+     */
     readonly ready: Promise<AmbientWorkerState | null>;
     /** 'worker' when off-thread, 'main' when it fell back. */
     readonly mode: 'worker' | 'main';
     readonly destroyed: boolean;
 
-    /** Last known snapshot; may lag by a frame. Use state() for a fresh read. */
+    /** From the last snapshot: ready, then each state(). A command does not update them. */
     readonly theme: string | undefined;
     readonly count: number;
     readonly config: AmbientConfig | undefined;
@@ -57,13 +78,20 @@ export interface AmbientWorkerInstance {
     readonly reducedMotion: boolean;
     readonly spawned: number;
 
+    /** A fresh snapshot. null after a failed start. */
     state(): Promise<AmbientWorkerState | null>;
 
     setTheme(name: string): this;
     updateConfig(partial: Partial<AmbientConfig>): this;
-    setFrameBudget(spec: FrameBudgetSpec | boolean | null): this;
+    /** A spec with onDegrade throws DataCloneError in worker mode. */
+    setFrameBudget(spec: FrameBudgetOptions | boolean | null): this;
+    /** Partial, as on the main thread: a key left out keeps its value. */
     setPointer(spec: PointerSpec): this;
     pause(): this;
+    /**
+     * Also ends a canvasControl.pause(). In a hidden tab the effect waits until
+     * the tab is shown.
+     */
     resume(): this;
     destroy(): void;
 }

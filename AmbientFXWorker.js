@@ -18,9 +18,9 @@
  */
 
 import { defineWorker } from '@zakkster/lite-worker';
-import { createAmbientFX } from './AmbientFX.js';
+import { createAmbientFX, resolvePointer, VERSION } from './AmbientFX.js';
 
-export const WORKER_VERSION = '1.7.0';
+export const WORKER_VERSION = VERSION;
 
 /** Absolute URL of the core module, resolved against this file. */
 const CORE_URL = new URL('./AmbientFX.js', import.meta.url).href;
@@ -40,11 +40,18 @@ export function ambientWorkerBody(ctx) {
     let initPayload = null;
     let reduced = false;
     let coreModule = null;
+    let env = null;
+    let proxy = null;
+    let started = false;
+    // Commands that came before the instance exists, replayed in order. null
+    // once there is an instance, or never will be.
+    let early = [];
     // A worker's requestAnimationFrame is not throttled by the host tab's
     // visibility the way the main thread's is, so an ambient backdrop would keep
-    // burning a core behind a hidden tab. Pause explicitly and remember that we
-    // -- not the caller -- did it, so an explicit pause() is never undone.
-    let autoPaused = false;
+    // burning a core behind a hidden tab. The loop runs only while the caller
+    // wants it AND it is shown, so neither one undoes the other.
+    let want = true;
+    let shown = true;   // tab visible, and no canvasControl.pause()
 
     const winListeners = new Map();
     const docListeners = new Map();
@@ -135,37 +142,56 @@ export function ambientWorkerBody(ctx) {
         };
     }
 
-    async function tryStart() {
-        if (fx !== null || ctl === null || initPayload === null) return;
+    function apply() {
+        if (fx === null) return;
+        if (want && shown) fx.resume();
+        else fx.pause();
+    }
 
-        const env = installEnv(ctl);
+    function show(v) {
+        // A repeat must not reach the core: it resets the frame budget there.
+        if (v === shown) return;
+        shown = v;
+        if (env !== null) env.doc.hidden = !v;
+        fire(docListeners, 'visibilitychange', { type: 'visibilitychange' });
+        apply();
+    }
+
+    function command(name, d) {
+        if (fx !== null) fx[name](d);
+        else if (early !== null) early.push([name, d]);
+    }
+
+    function messageOf(e) { return String((e && e.message) || e); }
+
+    async function tryStart() {
+        if (started || ctl === null || initPayload === null) return;
+        started = true;
         reduced = !!initPayload.reduced;
 
-        // The real module -- not a copy of it.
-        if (coreModule === null) {
+        try {
+            // The real module -- not a copy of it.
             coreModule = initPayload.module || await import(initPayload.coreUrl);
-        }
+            if (ctl === null) return;   // destroyed while it loaded
 
-        const proxy = makeCanvasProxy(ctl.canvas, ctl);
+            proxy = makeCanvasProxy(ctl.canvas, ctl);
+            fx = coreModule.createAmbientFX(proxy, initPayload.options || {});
+            apply();
 
-        ctl.onResize((w, h, dpr) => {
-            env.win.devicePixelRatio = dpr || 1;
-            for (const cb of Array.from(roCallbacks)) cb([{ target: proxy }], null);
-        });
-        ctl.onVisibility((visible) => {
-            env.doc.hidden = !visible;
-            fire(docListeners, 'visibilitychange', { type: 'visibilitychange' });
-            if (fx === null) return;
-            if (!visible) {
-                if (fx.running) { fx.pause(); autoPaused = true; }
-            } else if (autoPaused) {
-                autoPaused = false;
-                fx.resume();
+            const queued = early;
+            early = null;
+            for (const [name, d] of queued) {
+                // Reported as lite-worker reports a handler that throws; a bad
+                // command does not stop the start.
+                try { fx[name](d); } catch (e) { ctx.post('error', { message: messageOf(e) }); }
             }
-        });
-
-        fx = coreModule.createAmbientFX(proxy, initPayload.options || {});
-        ctx.post('afx:ready', snapshot());
+            ctx.post('afx:ready', snapshot());
+        } catch (e) {
+            if (ctl === null) return;
+            early = null;
+            if (fx !== null) { fx.destroy(); fx = null; }
+            ctx.post('afx:failed', { name: String((e && e.name) || 'Error'), message: messageOf(e) });
+        }
     }
 
     function snapshot() {
@@ -184,15 +210,38 @@ export function ambientWorkerBody(ctx) {
         };
     }
 
-    ctx.on('afx:init', (d) => { initPayload = d; tryStart(); });
-    ctx.onCanvas((surface, control) => { ctl = control; tryStart(); });
+    ctx.on('afx:init', (d) => {
+        initPayload = d;
+        want = !d.options || d.options.autoStart !== false;
+        tryStart();
+    });
+    ctx.onCanvas((surface, control) => {
+        ctl = control;
+        if (env === null) env = installEnv(control);
+        // Here, not after the core has loaded: a change during the load counts.
+        // At every canvas, because lite-worker 1.6 drops these at the next one.
+        control.onResize((w, h, dpr) => {
+            env.win.devicePixelRatio = dpr || 1;
+            for (const cb of Array.from(roCallbacks)) cb([{ target: proxy }], null);
+        });
+        control.onVisibility(show);
+        show(control.visible);
+        tryStart();
+    });
 
-    ctx.on('afx:setTheme', (d) => { if (fx) fx.setTheme(d); });
-    ctx.on('afx:updateConfig', (d) => { if (fx) fx.updateConfig(d); });
-    ctx.on('afx:setPointer', (d) => { if (fx) fx.setPointer(d); });
-    ctx.on('afx:setFrameBudget', (d) => { if (fx) fx.setFrameBudget(d); });
-    ctx.on('afx:pause', () => { autoPaused = false; if (fx) fx.pause(); });
-    ctx.on('afx:resume', () => { autoPaused = false; if (fx) fx.resume(); });
+    ctx.on('afx:setTheme', (d) => { command('setTheme', d); });
+    ctx.on('afx:updateConfig', (d) => { command('updateConfig', d); });
+    ctx.on('afx:setPointer', (d) => { command('setPointer', d); });
+    ctx.on('afx:setFrameBudget', (d) => { command('setFrameBudget', d); });
+    ctx.on('afx:pause', () => { want = false; apply(); });
+    ctx.on('afx:resume', (hidden) => {
+        // What the page says counts: canvasControl.resume() of lite-worker 1.2 says
+        // "visible" even in a hidden tab, and after canvasControl.dispose() nobody
+        // forwards the tab at all.
+        show(!hidden);
+        want = true;
+        apply();
+    });
 
     // Pointer events cannot reach a worker; the main side forwards coalesced
     // coordinates already relative to the canvas rect. Dispatching them through
@@ -211,6 +260,7 @@ export function ambientWorkerBody(ctx) {
     });
 
     ctx.on('afx:destroy', () => {
+        early = null;
         if (fx) { fx.destroy(); fx = null; }
         if (ctl) { ctl.dispose(); ctl = null; }
         ctx.close();
@@ -237,13 +287,15 @@ export function supportsWorkerMode(canvas) {
  * Returns the same control surface as `createAmbientFX`, minus the synchronous
  * getters -- the instance lives off-thread, so `config`/`count` are served from
  * the last snapshot and `state()` fetches a fresh one. `ready` resolves once the
- * worker has mounted.
+ * worker has mounted, and rejects when the effect cannot start.
+ *
+ * `onWorkerError` gets every error once, the one that rejected `ready` included.
  *
  * `fallback` (default true) transparently returns a main-thread instance when
  * the environment cannot do worker mode, so callers do not need two code paths.
  */
 export function createAmbientFXWorker(canvas, options = {}) {
-    const { fallback = true, workerName = 'ambient-fx', maxDpr = 2, ...rest } = options;
+    const { fallback = true, workerName = 'ambient-fx', maxDpr = 2, onWorkerError, ...rest } = options;
 
     if (!supportsWorkerMode(canvas)) {
         if (!fallback) {
@@ -255,30 +307,49 @@ export function createAmbientFXWorker(canvas, options = {}) {
         return wrapMainThread(createAmbientFX(canvas, rest));
     }
 
-    const handle = defineWorker(ambientWorkerBody, {
-        type: 'module',
-        name: workerName,
-        onError: typeof rest.onWorkerError === 'function' ? rest.onWorkerError : undefined,
-    }).spawn();
-
     const reduceMedia = (typeof window !== 'undefined' && typeof window.matchMedia === 'function')
         ? window.matchMedia(REDUCE_QUERY)
         : null;
 
+    const handle = defineWorker(ambientWorkerBody, { type: 'module', name: workerName }).spawn();
+
     let last = null;
     let destroyed = false;
+    let mounted = false;
+    let failed = false;
+    const tells = typeof onWorkerError === 'function';
 
-    const ready = new Promise((resolve) => {
-        const off = handle.on('afx:ready', (snap) => { off(); last = snap; resolve(snap); });
+    const ready = new Promise((resolve, reject) => {
+        const off = handle.on('afx:ready', (snap) => { off(); mounted = true; last = snap; resolve(snap); });
+
+        function onFault(err, fatal) {
+            // Before the callback, which may throw.
+            if (fatal && !mounted) { failed = true; reject(err); }
+            if (tells) onWorkerError(err);
+        }
+        handle.on('afx:failed', (d) => { onFault(toError(d), true); });
+        // An Error: the script did not run, or threw outside a handler. A plain
+        // { message }: a command threw in a worker that goes on.
+        handle.on('error', (e) => {
+            if (e instanceof Error) onFault(e, true);
+            else onFault(toError(e), false);
+        });
     });
+    // The callback is told, so an unused `ready` is no unhandled rejection.
+    if (tells) ready.catch(() => {});
 
-    handle.post('afx:init', {
-        coreUrl: CORE_URL,
-        options: rest,
-        reduced: !!(reduceMedia && reduceMedia.matches),
-    });
-
-    const canvasCtl = handle.adoptCanvas(canvas, { maxDpr });
+    let canvasCtl;
+    try {
+        handle.post('afx:init', {
+            coreUrl: CORE_URL,
+            options: rest,
+            reduced: !!(reduceMedia && reduceMedia.matches),
+        });
+        canvasCtl = handle.adoptCanvas(canvas, { maxDpr });
+    } catch (e) {
+        handle.destroy();   // the caller gets no instance to destroy
+        throw e;
+    }
 
     // Reduced-motion lives on the main thread; forward flips so the worker's
     // instance degrades and restores exactly like an on-thread one.
@@ -314,7 +385,7 @@ export function createAmbientFXWorker(canvas, options = {}) {
     function onOut() { if (!destroyed) handle.post('afx:pointer', { out: true }); }
 
     function bindPointer() {
-        if (pointerBound || typeof window === 'undefined') return;
+        if (pointerBound || destroyed || typeof window === 'undefined') return;
         window.addEventListener('pointermove', onMove, { passive: true });
         window.addEventListener('pointerdown', onMove, { passive: true });
         window.addEventListener('pointerup', onEnd, { passive: true });
@@ -329,7 +400,23 @@ export function createAmbientFXWorker(canvas, options = {}) {
         window.removeEventListener('pointercancel', onOut);
         pointerBound = false;
     }
-    if (rest.pointer && rest.pointer.mode && rest.pointer.mode !== 'off') bindPointer();
+
+    // The spec as the core keeps it: a key left out keeps its last value.
+    let pointer = resolvePointer();
+    function trackPointer(next) {
+        try {
+            pointer = resolvePointer({
+                mode: next && next.mode !== undefined ? next.mode : pointer.mode,
+                radius: next && next.radius !== undefined ? next.radius : pointer.radius,
+                strength: next && next.strength !== undefined ? next.strength : pointer.strength,
+            });
+        } catch {
+            return;   // refused by the core too, and the worker reports it
+        }
+        if (pointer.mode === 'off') unbindPointer();
+        else bindPointer();
+    }
+    trackPointer(rest.pointer);
 
     return {
         /** Escape hatch: the underlying lite-worker handle. */
@@ -350,7 +437,7 @@ export function createAmbientFXWorker(canvas, options = {}) {
 
         /** Fetch a fresh snapshot from the worker. */
         async state() {
-            if (destroyed) return last;
+            if (destroyed || failed) return last;
             last = await handle.call('afx:state');
             return last;
         },
@@ -360,12 +447,17 @@ export function createAmbientFXWorker(canvas, options = {}) {
         setFrameBudget(spec) { handle.post('afx:setFrameBudget', spec); return this; },
         setPointer(spec) {
             handle.post('afx:setPointer', spec);
-            if (spec && spec.mode && spec.mode !== 'off') bindPointer();
-            else unbindPointer();
+            trackPointer(spec);
             return this;
         },
         pause() { handle.post('afx:pause'); return this; },
-        resume() { handle.post('afx:resume'); return this; },
+        resume() {
+            // Also ends a canvasControl.pause(), which would stop the loop again
+            // at the next tab switch.
+            canvasCtl.resume();
+            handle.post('afx:resume', typeof document !== 'undefined' && !!document.hidden);
+            return this;
+        },
 
         destroy() {
             if (destroyed) return;
@@ -380,6 +472,12 @@ export function createAmbientFXWorker(canvas, options = {}) {
             handle.destroy();
         },
     };
+}
+
+function toError(d) {
+    const err = new Error(d.message);
+    if (d.name) err.name = d.name;
+    return err;
 }
 
 /** Presents a main-thread instance through the worker-mode surface. */

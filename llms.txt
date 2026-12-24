@@ -273,9 +273,25 @@ only by this path.
   (`setTheme`, `updateConfig`, `setPointer`, `setFrameBudget`, `pause`, `resume`,
   `destroy`), plus `ready` (Promise), `mode` ('worker' | 'main'), and
   `state()` -> Promise<snapshot>. Synchronous getters serve the last snapshot.
+  No `baseConfig`, `pointer` or `frameBudget` getter.
+- `ready` rejects when the effect cannot start; then call `destroy()`. The canvas
+  was transferred, so a retry needs a new one. `state()` then gives null.
+  `destroy()` before the effect loaded leaves `ready` pending.
+- `options.onWorkerError(err)` gets each fault once: a failed start, a bad command
+  (`setTheme('Nope')`), a later worker error. When it is given, a `ready` you
+  never handle is not an unhandled rejection; without it, it is.
+- Commands sent before `ready` are kept and applied at the start.
+- `resume()` also ends a `canvasControl.pause()`; in a hidden tab the effect waits
+  until the tab is shown. An effect built in a hidden tab waits too.
+- `setPointer` is partial, as on the main thread.
+- Options are copied to the worker: a function (`frameBudget.onDegrade`) throws
+  `DataCloneError`. Themes and behaviors registered on the page do not exist there.
+- `lite-worker` before 1.6.0 ends a `canvasControl.pause()` at the next tab switch,
+  and its `canvasControl.resume()` runs the effect also in a hidden tab.
 - `supportsWorkerMode(canvas) -> boolean`.
 - `options.fallback` (default true) returns a main-thread instance behind the
-  same interface when worker mode is unavailable; `false` throws instead.
+  same interface when worker mode is unavailable; `false` throws instead. In
+  fallback mode a start fault throws from `createAmbientFXWorker` itself.
 - The worker body is serialized via `Function.prototype.toString()` and then
   dynamically imports the real `AmbientFX.js` by absolute URL, so off-thread and
   on-thread rendering cannot drift.

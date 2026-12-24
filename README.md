@@ -45,8 +45,21 @@ Run the whole atmosphere off the main thread on an `OffscreenCanvas`:
 import { createAmbientFXWorker } from '@zakkster/lite-ambient-fx/worker';
 
 const fx = createAmbientFXWorker(canvas, { theme: 'Aurora' });
-await fx.ready;
+try {
+    await fx.ready;
+} catch (err) {
+    console.warn(err.message);
+    fx.destroy();   // the canvas went to the worker: a retry needs a new one
+}
 ```
+
+- `ready` rejects when the effect cannot start. Give `onWorkerError` to hear of
+  later faults too, such as an unknown theme in `setTheme()`.
+- `destroy()` before the effect has loaded leaves `ready` pending.
+- A hidden tab pauses the effect, and `resume()` there waits until the tab is shown.
+- A function in the options (`frameBudget.onDegrade`) throws `DataCloneError`.
+  Themes and behaviors you registered on the page do not exist in the worker.
+  See COOKBOOK recipe 17.
 
 This is a **separate export path**. The core file stays zero-dependency and
 single-file; `@zakkster/lite-worker` is an optional peer that is only resolved
@@ -628,11 +641,19 @@ dialog.addEventListener("close", () => fx.resume());
 
 ## Testing
 
-Sixteen `node:test` suites under `test/` (run by `npm test`) cover the pure helpers, the full lifecycle under a minimal DOM shim, the behavior/registry contract, the color pipeline, frame budget, blend modes, curves, worker mode, and four package gates — visibility-pause, resize-preservation, sprite-cache leak soak, and the reduced-motion snapshot. VERSION parity with `package.json` is asserted, so a forgotten bump fails the suite.
+Sixteen `node:test` suites under `test/` (run by `npm test`) cover the pure helpers, the full lifecycle under a minimal DOM shim, the behavior/registry contract, the color pipeline, frame budget, blend modes, curves, worker mode (also on the real `lite-worker`, with a Node worker thread standing in for the Web Worker), and four package gates — visibility-pause, resize-preservation, sprite-cache leak soak, and the reduced-motion snapshot. VERSION parity with `package.json` is asserted, so a forgotten bump fails the suite.
 
 ```
 npm test
 ```
+
+Worker mode in real browsers is checked by hand. It needs a `playwright-core` of your own:
+
+```
+LW_PLAYWRIGHT=/path/to/playwright-core/index.mjs npm run test:browser
+```
+
+`LITE_WORKER_BUILDS` takes paths to `lite-worker`'s `Worker.js`, separated by `:` (default: the installed one). `BROWSERS` defaults to `"chromium firefox"`. Safari, and a tab hidden by the browser itself, were not run.
 
 The zero-GC, allocation, and leak budgets are proven separately by a standalone gate the fast suite does not run:
 
