@@ -5,6 +5,16 @@ All notable changes to `@zakkster/lite-ambient-fx` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- `llms.txt` describes the current API. Its main block still listed 6 themes and
+  4 behaviors and left out the pointer options and the frame-budget, blend-mode,
+  curve and color APIs. It also said that `updateConfig` leaves live particles
+  alone; since 1.1.0 every call respawns the whole field. The recipe for a static
+  frame under reduced motion left the canvas empty; it now draws one frame.
+
 ## [1.9.0] -- 2026-12-24
 
 You need this release if you use `/worker` with `canvasControl.pause()`: the

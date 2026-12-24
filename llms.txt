@@ -22,39 +22,76 @@ const fx = createAmbientFX(canvasElement, { theme: "Void" });
 ## Public API
 
 ```ts
-type BuiltInBehavior = "EMBER" | "MIST" | "FLOAT" | "CHAOS";
-type BehaviorName = BuiltInBehavior | (string & {});
-type ThemeName = "Fire" | "Night" | "Ice" | "Frost" | "Toxic" | "Void";
+type BuiltInBehavior = "EMBER" | "MIST" | "FLOAT" | "CHAOS" | "FALL";
+type BehaviorName = BuiltInBehavior | (string & {});    // plus registerBehavior names
+type BuiltInTheme =
+    | "Fire" | "Night" | "Cosmic" | "MoltenGold" | "SolarFlare"            // EMBER
+    | "Ice" | "Frost" | "Aurora" | "Sandstorm" | "ShadowWisp"              // MIST
+    | "Toxic" | "Dust" | "Fireflies" | "Stardust" | "ToxicBubble"          // FLOAT
+    | "Void" | "Abyss" | "Bioluminescence" | "NeonGlitch"                  // CHAOS
+    | "Snow" | "Rain" | "Sakura" | "Meteor";                               // FALL
+type ThemeName = BuiltInTheme | (string & {});          // plus registerTheme names
+type Curve = readonly number[];     // >= 2 evenly spaced points over a particle's life
 
 interface AmbientConfig {
     behavior: BehaviorName;
     colors: string[];
-    spark: string;
-    count: number;
+    spark: string;              // rarer highlight, ~10% of spawns
+    count: number;              // integer >= 0
     wind: { x: number; y: number };
     decay: number;
     speed: number;
     size: number;
-    alpha: number;      // clamped to [0, 1]
-    turbulence: number;
+    alpha: number;              // 0 to 1; a number outside that range throws
+    turbulence: number;         // for FALL, the sway amplitude
+    depthBands?: 0 | 2 | 3;     // parallax layers; absent or 0 = continuous depth
+    stretch?: number;           // FALL only: 0 = round, ~2.2 = rain streak
+    blendMode?: BlendMode;      // canvas blend mode; default "source-over"
+    alphaCurve?: Curve;         // multiplies alpha over life
+    sizeCurve?: Curve;          // multiplies size over life
+}
+
+interface PointerSpec {
+    mode?: "off" | "repel" | "attract";   // default "off"
+    radius?: number;                       // CSS px, default 140
+    strength?: number;                     // default 8
+}
+
+interface FrameBudgetOptions {
+    targetMs?: number;      // p90 above this steps count down; default 20
+    restoreMs?: number;     // p90 below this steps it back up; default targetMs * 0.7
+    cooldown?: number;      // frames between steps; default 60
+    stepFrac?: number;      // share of the base count per step; default 0.1
+    minCount?: number;      // default 20
+    onDegrade?(e: { from: number; to: number; reason: "over-budget" | "restore"; p90: number }): void;
 }
 
 interface AmbientOptions {
-    theme?: ThemeName;                    // default "Fire"
+    theme?: ThemeName;                     // default "Fire"
     overrides?: Partial<AmbientConfig>;    // shallow-merges wind
     autoStart?: boolean;                   // default true
+    reducedMotion?: boolean;               // default true: respect the OS setting
+    pointer?: PointerSpec;
+    frameBudget?: boolean | FrameBudgetOptions | null;    // default off
 }
 
 interface AmbientInstance {
-    setTheme(name: ThemeName): void;
+    setTheme(name: ThemeName): void;       // drops earlier overrides
     updateConfig(overrides: Partial<AmbientConfig>): void;
-    readonly config: AmbientConfig;
-    readonly theme: ThemeName;
-    readonly count: number;
-    readonly running: boolean;
+    setPointer(next: PointerSpec): void;   // partial: a key left out keeps its value
+    setFrameBudget(spec: boolean | FrameBudgetOptions | null): void;
     pause(): void;
     resume(): void;
     destroy(): void;
+    readonly config: AmbientConfig;        // as rendered (reduced motion applied)
+    readonly baseConfig: AmbientConfig;    // as requested
+    readonly theme: ThemeName;
+    readonly count: number;                // live particles
+    readonly running: boolean;
+    readonly reducedMotion: boolean;
+    readonly pointer: { mode: "off" | "repel" | "attract"; radius: number; strength: number };
+    readonly frameBudget: FrameBudget | null;
+    readonly spawned: number;              // particles respawned after they died, since mount
 }
 
 interface Particle {
@@ -68,8 +105,10 @@ interface Particle {
     vx: number; vy: number;
     decay: number;
     maxAlpha: number;
-    anchorX: number; anchorY: number;    // MIST-only, zeroed otherwise
-    pulseOffset: number;                  // MIST-only, zeroed otherwise
+    anchorX: number; anchorY: number;     // MIST-only, zeroed otherwise
+    pulseOffset: number;                   // MIST-only, zeroed otherwise
+    terminal: number;                      // FALL-only, zeroed otherwise
+    driftPhase: number; driftSpeed: number; driftAmp: number;    // FALL-only, zeroed otherwise
 }
 
 interface FrameContext {
@@ -89,30 +128,60 @@ interface BehaviorDefinition {
     tick(particles: Particle[], ctx: CanvasRenderingContext2D, frame: FrameContext): void;
 }
 
-// Factory
+// Factory (also the default export)
 function createAmbientFX(canvas: HTMLCanvasElement, options?: AmbientOptions): AmbientInstance;
 
-// Registry
-const BEHAVIORS: Record<string, BehaviorDefinition>;
-function registerBehavior(name: string, def: BehaviorDefinition): void;
+// Registries
+const THEMES: Record<string, AmbientConfig>;             // null-prototype, 23 built-ins
+const THEME_META: Array<{ id: ThemeName; name: string; icon: string; behavior: BehaviorName }>;
+const BEHAVIORS: Record<string, BehaviorDefinition>;     // null-prototype, 5 built-ins
 function registerTheme(name: string, config: AmbientConfig, meta?: { name?: string; icon?: string }): AmbientConfig;
+function registerBehavior(name: string, def: BehaviorDefinition): void;
+
+// Config helpers
+function mergeThemeConfig(base: AmbientConfig, overrides: Partial<AmbientConfig> | null | undefined): AmbientConfig;
+function validateConfig(cfg: AmbientConfig): AmbientConfig;    // throws; returns its input
 function degradeForReducedMotion(cfg: AmbientConfig): AmbientConfig;
+function resolvePointer(spec?: PointerSpec | null): { mode, radius, strength };
+
+// Color and theme interpolation (OKLCH)
+function parseColor(input: string, out?: Float64Array): Float64Array;    // [L, C, H]
+const oklchFromHex: typeof parseColor;                   // the same function
+function formatColor(L: number, C: number, H: number): string;           // "#rrggbb"
+const hexFromOklch: typeof formatColor;                  // the same function
+function lerpOklch(a, b, t: number, out): typeof out;    // [L, C, H] triples; out is required
+function colorsFromPalette(stops: PaletteStop[], opts?: { count?: number }): string[];
+function lerpTheme(a: AmbientConfig, b: AmbientConfig, t: number, out?: AmbientConfig): AmbientConfig;
+
+// Frame budget for a render loop of your own
+function createFrameBudget(opts?: FrameBudgetOptions): FrameBudget;
+
+interface FrameBudget {
+    note(dtMs: number, count: number): number;    // -1 = no change, else the new count
+    setBaseCount(n: number): void;
+    reset(): void;
+    readonly targetMs: number; readonly restoreMs: number; readonly minCount: number;
+    readonly baseCount: number; readonly currentCount: number; readonly windowFilled: boolean;
+}
+
+// Small helpers
+function sampleCurve(curve: Curve, t: number): number;
 function sampleDepth(bands?: 0 | 2 | 3): number;
-function resolvePointer(spec?: PointerSpec): { mode, radius, strength };
-
-// Constants
-const VERSION: string;
-const THEMES: Record<ThemeName, AmbientConfig>;  // null-prototype registry, 9 built-ins
-const THEME_META: Array<{ id: ThemeName; name: string; icon: string; behavior: BuiltInBehavior }>;
-
-// Pure helpers
-function mergeThemeConfig(base: AmbientConfig, overrides: Partial<AmbientConfig> | null): AmbientConfig;
-function validateConfig(cfg: AmbientConfig): AmbientConfig;
 function envelopeAlpha(mode: BuiltInBehavior, life: number, maxAlpha: number): number;
-function sinLut(index: number): number;
-function deltaScale(dtMs: number): number;
+function sinLut(index: number): number;            // index in degrees
+function deltaScale(dtMs: number): number;         // dtMs / 16
+function ambientSpriteCacheStats(): { colors: number; sprites: number; retained: number };
 function clearAmbientSpriteCache(colors?: string[]): void;
+const VERSION: string;
 ```
+
+`BlendMode` is one of: source-over, lighter, screen, multiply, overlay, darken,
+lighten, color-dodge, color-burn, hard-light, soft-light, difference, exclusion,
+hue, saturation, color, luminosity.
+
+A theme is selected by its id (`"Night"`), not by its THEME_META display name.
+The two can collide: the display name of `Night` is "Stardust", and `Stardust`
+is also the id of another theme.
 
 ## Behavior semantics (built-ins)
 
@@ -129,6 +198,9 @@ function clearAmbientSpriteCache(colors?: string[]): void;
 - **CHAOS** -- random omnidirectional velocity; straight lines; ~7.8Hz
   bit-flicker on alpha (via `Math.trunc(timestamp / 128)`). `life` is
   0..1 progress; dies at >=1 or on edge exit. `spriteLogical: 64`.
+- **FALL** -- falling particles: each accelerates to a terminal velocity
+  scaled by its depth, with sway from `turbulence`. `stretch` draws them as
+  streaks. `life` is 0..1; short fade-in, no fade-out. `spriteLogical: 64`.
 
 ## Adding a custom behavior
 
@@ -148,21 +220,27 @@ registerBehavior("SNOW", {
 });
 ```
 
-The `Particle` shape is monomorphic -- every field (including MIST-only
-`anchorX`/`anchorY`/`pulseOffset`) is present on every particle. Custom
-behaviors zero out the fields they don't use.
+The `Particle` shape is monomorphic -- every field (including the MIST-only
+and FALL-only ones) is present on every particle. Custom behaviors zero out
+the fields they don't use.
 
 ## Configuration semantics
 
-- `updateConfig` changes take effect for **new spawns**; alive particles
-  keep the values baked at spawn. Sliding a knob feels smooth this way.
+- Every `updateConfig` and `setTheme` call respawns the whole field at once, at
+  new random positions. Calling `updateConfig` many times a second (a slider, a
+  `lerpTheme` cycle) makes the particles jump on each call.
+- `updateConfig` merges over the current config; `setTheme` starts again from the
+  preset, without earlier overrides.
 - `wind` on `overrides` shallow-merges: `{ wind: { x: 1 } }` preserves
   the existing `y`.
-- `overrides.colors` or `overrides.spark` triggers targeted sprite-cache
-  eviction of the previous palette.
-- `overrides.behavior` re-primes sprites (mist vs core sprite logical
-  sizes differ) and re-inits the particle pool.
-- `overrides.count` re-inits the pool (grow or trim tail).
+- Sprites of colors that no live instance uses any more are dropped from the
+  shared cache.
+- An invalid value throws, and the running config stays as it was. One exception:
+  a color string the browser cannot parse also throws, but the new config is
+  already in place and drawing breaks until you set valid colors.
+- Some behaviors ignore some fields: MIST ignores `speed` and `decay`, FLOAT ignores
+  `wind.x` and `turbulence`, CHAOS ignores `wind` and `turbulence`. A positive
+  `wind.y` pushes EMBER and FLOAT up, but MIST and FALL down.
 
 ## Sizing
 
@@ -187,7 +265,8 @@ The module handles DPR internally; sprites are rasterized at
 
 - Target: 40-500 particles as an atmosphere layer behind normal UI.
 - Not the tool for 10 000+ particles. Reach for an SoA GPU pipeline instead.
-- Zero allocation on the render loop:
+- Zero allocation on the render loop (with frameBudget on, one small typed-array
+  view per frame):
   - Nested `Map<color, Map<physical, canvas>>` sprite cache -- no key
     strings.
   - Sprite reference cached on the particle at spawn time -- no
@@ -199,7 +278,7 @@ The module handles DPR internally; sprites are rasterized at
 
 ## Runtime targets
 
-- ES2020 + Canvas 2D.
+- ES2021 + Canvas 2D.
 - Chrome/Edge/Firefox (last two majors), Safari 14+, Twitch Extensions.
 - Node 18+ (for tests only, under a minimal DOM shim).
 - Not SSR-safe to construct; module import is safe (no top-level DOM
@@ -207,7 +286,9 @@ The module handles DPR internally; sprites are rasterized at
 
 ## Zero-dependency pledge
 
-No runtime imports from anywhere. Single-file ESM. `sideEffects: false`.
+The core (`AmbientFX.js`) is a single ESM file with no runtime imports. Only the
+separate `/worker` entry imports something: `@zakkster/lite-worker`, an optional
+peer. `sideEffects: false`.
 
 ## License
 
@@ -220,38 +301,78 @@ installs a custom preset (or overrides a built-in); it is instantly usable via
 theme pickers keep working. `config` must be a COMPLETE AmbientConfig -- validateConfig
 rejects a missing wind/size/speed/decay/turbulence rather than letting them NaN the tick loop.
 
-Nine built-in presets: Fire, Night, Ice, Frost, Toxic, Void (v1.0) + Dust, Aurora, Abyss (v1.1).
-Snow, and the FALL behavior it needs, are planned for v1.2.0.
+The 23 built-in presets are listed by behavior under Public API.
 
 ## Reduced motion (v1.1.0)
 `prefers-reduced-motion: reduce` is respected by default, zero config. When it matches, the
-instance renders a degraded config: count clamped to 8..40, speed x0.35, turbulence x0.6;
-palette, spark and behavior preserved. Tracked live via a matchMedia change listener (torn
-down in destroy()), so flipping the OS setting degrades or restores without a reload.
+instance renders a degraded config: count x0.2 clamped to 8..40 (so `count: 0` becomes 8),
+speed x0.35, turbulence x0.6; palette, spark and behavior preserved. Tracked live via a
+matchMedia change listener (torn down in destroy()), so flipping the OS setting degrades or
+restores without a reload.
 
 While active the degrade is re-applied after setTheme() and updateConfig() -- the user's
 accessibility preference outranks the developer's count knob. `instance.baseConfig` reports
 what was requested, `instance.config` reports what is rendering, `instance.reducedMotion` is
 the live flag. Opt out with `createAmbientFX(canvas, { reducedMotion: false })`.
-For a fully static single frame: `if (fx.reducedMotion) fx.pause();` right after mounting.
+For a static picture, pause after the first drawn frame (the second animation frame);
+`pause()` right after mounting leaves the canvas empty:
+`if (fx.reducedMotion) requestAnimationFrame(() => requestAnimationFrame(() => fx.pause()));`
 
 ## FALL behavior + parallax + pointer (v1.2.0)
 FALL is the fifth built-in behavior: downward drift with a per-particle terminal velocity
-(scaled by depth) and phase/speed/amplitude sway. Unlocks the Snow and Rain presets.
-`cfg.stretch` elongates the sprite along the fall vector -- that is the only difference
-between Snow (round) and Rain (streaks).
+(scaled by depth) and phase/speed/amplitude sway. Used by Snow, Rain, Sakura and
+Meteor. `cfg.stretch` makes the sprite taller with fall speed: Snow has none (round), Rain
+has 2.2 (streaks). Streaks stay vertical in wind.
 
 `cfg.depthBands` (0 | 2 | 3, optional) quantizes z into discrete parallax layers at spawn.
-Every behavior already scales size/alpha/movement by z, so banding z IS the parallax --
-no extra draw pass, no per-frame cost. Absent = the original continuous ramp, so all
-pre-1.2 presets are pixel-identical.
+EMBER, MIST, FLOAT and FALL scale size, alpha and movement by z, so banding z IS the
+parallax -- no extra draw pass, no per-frame cost. CHAOS does not use z (only the pointer
+force does), so `depthBands` does not change how it looks. Absent or 0 = the continuous ramp.
 
 `createAmbientFX(canvas, { pointer: { mode: 'repel'|'attract'|'off', radius, strength } })`
 plus `instance.setPointer(partial)` and `instance.pointer`. Implemented as ONE pass over the
 pool in the instance loop, before behavior.tick -- so custom behaviors registered via
-registerBehavior get pointer reactivity for free. Cosine falloff LUT (64 entries, bitmask
-indexed), force scaled by particle depth. Listeners on window (a backdrop is usually
-pointer-events:none), canvas rect cached at resize. Disabled under prefers-reduced-motion.
+registerBehavior get pointer reactivity for free. The pass moves `p.x` / `p.y`: MIST draws
+at `anchorX` / `anchorY`, so MIST themes do not react, and a custom behavior reacts only if
+it draws at `x` / `y`. Cosine falloff LUT (64 entries, bitmask indexed), force scaled by
+particle depth. Listeners on window (a backdrop is usually pointer-events:none), canvas rect
+cached at resize. Disabled under prefers-reduced-motion.
+
+## Color helpers (v1.3.0)
+
+- `parseColor` takes 3- or 6-digit hex or `oklch(L C H)`: C a plain number, H in
+  degrees, L a number or a percentage. `rgb()`, `hsl()` and named colors throw, also
+  in `lerpTheme`. `oklab()` or a percentage for C does not throw: the color is wrong.
+- `colorsFromPalette` turns palette stops into the `string[]` that `colors` wants:
+  strings `parseColor` takes, `{ l, c, h }`, `{ color }`, or `[position, stop]`.
+  The output of `scale.steps()` in `@zakkster/lite-hueforge` works unchanged.
+- `lerpTheme(a, b, t, out)` interpolates colors in OKLCH and numbers linearly;
+  `behavior`, `depthBands` and `stretch` switch at t = 0.5. It does not carry
+  `blendMode`, `alphaCurve` or `sizeCurve`. Applied with `updateConfig`, the running
+  theme keeps its own values for these, and for `depthBands` and `stretch` when the
+  result has none. Pass `out` to reuse its objects.
+
+## Frame budget (v1.4.0)
+
+Off by default. `frameBudget: true` or an options object watches the p90 of the
+last 32 frame times and lowers the particle count when it is above `targetMs`,
+then raises it again below `restoreMs`. A frame time is the time between two frames,
+about 16.7 ms on a 60 Hz screen even with no load, so with the default `restoreMs`
+(14) the count never comes back up there: pass `restoreMs: 18`. It must be below
+`targetMs`, or it throws. Turning the budget off keeps the lowered count until the
+next `updateConfig` or `setTheme`. `fx.count` is the live number;
+`config.count` and `baseConfig.count` do not change. `setFrameBudget` changes the
+policy live. `createFrameBudget` is the same logic for a loop of your own: call
+`note(dtMs, count)` each frame and apply the result when it is not -1.
+
+## Blend modes and curves (v1.5.0, v1.6.0)
+
+`blendMode` is set on the 2D context before each frame. `alphaCurve` and
+`sizeCurve` are piecewise linear over a particle's life and multiply what the
+behavior already does: `alphaCurve: [0, 1, 0]` fades in and out, `sizeCurve:
+[1, 2.5]` grows. For MIST, life is one 72-second cycle that
+all blobs start together, at mount and again at each `updateConfig`: with
+`[0, 1, 0]` the field starts empty.
 
 ## Positioning vs @zakkster/lite-snow and @zakkster/lite-rain
 lite-ambient-fx FALL does NOT replace them. Those are weather SIMULATIONS: SoA Float32Array
@@ -272,7 +393,9 @@ only by this path.
   rasterization on a worker. Same control surface as `createAmbientFX`
   (`setTheme`, `updateConfig`, `setPointer`, `setFrameBudget`, `pause`, `resume`,
   `destroy`), plus `ready` (Promise), `mode` ('worker' | 'main'), and
-  `state()` -> Promise<snapshot>. Synchronous getters serve the last snapshot.
+  `state()` -> Promise<snapshot>. Synchronous getters serve the last snapshot,
+  taken at `ready` and at each `state()` call, so await `state()` to see a change.
+  Before `ready`, `theme` and `config` are undefined and `count` is 0.
   No `baseConfig`, `pointer` or `frameBudget` getter.
 - `ready` rejects when the effect cannot start; then call `destroy()`. The canvas
   was transferred, so a retry needs a new one. `state()` then gives null.
@@ -288,7 +411,8 @@ only by this path.
   `DataCloneError`. Themes and behaviors registered on the page do not exist there.
 - `lite-worker` before 1.6.0 ends a `canvasControl.pause()` at the next tab switch,
   and its `canvasControl.resume()` runs the effect also in a hidden tab.
-- `supportsWorkerMode(canvas) -> boolean`.
+- `supportsWorkerMode(canvas) -> boolean`. `WORKER_VERSION` is the package version.
+- More options: `workerName` (default 'ambient-fx') and `maxDpr` (default 2).
 - `options.fallback` (default true) returns a main-thread instance behind the
   same interface when worker mode is unavailable; `false` throws instead. In
   fallback mode a start fault throws from `createAmbientFXWorker` itself.
@@ -305,6 +429,7 @@ only by this path.
 - `ambientSpriteCacheStats() -> { colors, sprites, retained }`. `retained` is
   colors still claimed by a live instance -- the number that climbs if the cache
   leaks. Cheap enough to poll per frame.
-- `fx.spawned` -- monotonic spawn total since mount. Diff per frame for a
-  profiler counter. See COOKBOOK recipe 18 for the `@zakkster/lite-profiler`
-  wiring (a recipe, not a dependency).
+- `fx.spawned` -- particles respawned after they died, since mount. The first fill
+  and the respawn on `updateConfig` / `setTheme` do not count; MIST stays at 0.
+  Diff per frame for a profiler counter. See COOKBOOK recipe 18 for the
+  `@zakkster/lite-profiler` wiring (a recipe, not a dependency).
